@@ -1,0 +1,275 @@
+# ============================================================
+# Dynamic Shrinkage TVP (R)
+# PG prior + Omori(2007) 10-comp mixture observation
+# Per-coefficient {phi_j, mu_j}; FFBS for beta; Gaussian draw for h
+# Stores h draws; QQ uses v_hat = E[exp(h)] to avoid Jensen bias
+# ============================================================
+
+if (!requireNamespace("BayesLogit", quietly = TRUE)) install.packages("BayesLogit")
+library(BayesLogit)  # rpg()
+
+set.seed(123)
+
+# ---------- numerics: robust helpers ----------
+chol_psd <- function(S){
+  # 1) 强制对称，先把明显的数值非对称抹掉
+  S <- 0.5 * (S + t(S))
+  # 2) 逐级 jitter 试一次
+  jitter <- 0
+  for(k in 1:6){
+    out <- try(chol(S + jitter * diag(nrow(S))), silent = TRUE)
+    if (!inherits(out, "try-error")) return(out)
+    jitter <- if (jitter == 0) 1e-10 else jitter * 10
+  }
+  # 3) 兜底：特征值托底到相对阈值，然后再 chol
+  eg  <- eigen(S, symmetric = TRUE)
+  lam <- eg$values
+  # 自适应阈值：相对于谱半径/1
+  tol <- 1e-12 * max(1, max(lam, na.rm = TRUE))
+  lam <- pmax(lam, tol)
+  Spsd <- eg$vectors %*% (lam * t(eg$vectors))
+  chol(Spsd)
+}
+
+rmvnorm_psd <- function(mean, Sigma){
+  # 用相同套路保证 PSD
+  S <- 0.5 * (Sigma + t(Sigma))
+  R <- chol_psd(S)        # R'R ≈ S (R 是上三角)
+  as.numeric(mean + t(R) %*% rnorm(length(mean)))
+}
+
+build_D_phi <- function(phi, n){
+  D <- matrix(0, n, n); diag(D) <- 1
+  if (n >= 2) for (t in 2:n) D[t, t-1] <- -phi
+  D
+}
+
+# ---------- simulate sparse & time-varying betas ----------
+T  <- 150; p <- 4; sigma_eps <- 0.5
+X  <- matrix(rnorm(T*p), T, p)
+
+
+make_h_truth <- function(Tm1, pattern){
+  h <- rep(-4, Tm1)  # baseline low var
+  if(pattern == "bursty"){
+    for(b in list(c(30,8,-0.5), c(90,10,-1.2), c(120,6,-0.3))){
+      s <- b[1]; w <- b[2]; lv <- b[3]
+      idx <- s:(s+w-1); idx <- idx[idx>=1 & idx<=Tm1]; h[idx] <- lv
+    }
+  } else if(pattern == "drift"){
+    h <- h + seq(0, 1.2, length.out=Tm1)
+    if(Tm1>90) h[91:Tm1] <- h[91:Tm1] - seq(0, 1.2, length.out=Tm1-90)
+  } else if(pattern == "blocks"){
+    for(s in c(20, 70, 110)){
+      idx <- s:(s+12-1); idx <- idx[idx>=1 & idx<=Tm1]; h[idx] <- -1.5
+    }
+  }
+  spike_prob <- 0.1       # 3% 的时间点来个小 spike
+  spike_sd   <- 0.35       # spike 强度小
+  spike_bump <- rnorm(Tm1, 0, spike_sd) * rbinom(Tm1, 1, spike_prob)
+  h <- h + spike_bump
+  h
+}
+patterns <- c("zeroish","bursty","blocks","drift")[1:p]
+H_true   <- do.call(cbind, lapply(patterns, function(pat) make_h_truth(T-1, pat)))  # (T-1)×p
+
+
+beta_true <- matrix(0, T, p)
+s_true    <- matrix(0, T, p)
+for(j in 1:p){
+  for(t in 1:(T-1)){
+    omega <- rnorm(1, sd = exp(0.5 * H_true[t, j]))
+    s_true[t+1, j]    <- s_true[t, j] + omega
+    beta_true[t+1, j] <- beta_true[t, j] + s_true[t, j]
+  }
+}
+y <- rowSums(X * beta_true) + rnorm(T, sd=sigma_eps)
+
+# ---------- hyperparameters ----------
+nH    <- T - 1
+c_eps <- 1e-6               # stabilizer in log(omega^2 + c)
+# Per-coefficient persistence & global level (WILL BE UPDATED):
+phi   <- rep(0.98, p)       # φ_j initial
+mu_h  <- rep(-3.5, p)       # μ_j initial
+# weak priors for μ_j:
+m0 <- 0; s0 <- 10
+# prior for phi_j: ((phi_j+1)/2) ~ Beta(a_phi, b_phi) encouraging persistence
+a_phi <- 10; b_phi <- 2
+
+# ---------- FFBS (LLT form) ----------
+I <- diag(p)
+A <- rbind(cbind(I, I), cbind(matrix(0, p, p), I))
+R <- rbind(matrix(0, p, p), diag(p))
+a1 <- rep(0, 2*p); P1 <- diag(2*p)*10
+
+ffbs <- function(y, X, h, sigma_eps, a1, P1){
+  T  <- nrow(X); p <- ncol(X)
+  a_pred <- matrix(0, T, 2*p)
+  a_filt <- matrix(0, T, 2*p)
+  P_pred <- array(0, dim=c(T, 2*p, 2*p))
+  P_filt <- array(0, dim=c(T, 2*p, 2*p))
+  a_t <- a1; P_t <- P1
+  for(t in 1:T){
+    if (t==1){ a_pred[t,] <- a_t; P_pred[t,,] <- 0.5*(P_t + t(P_t)) + 1e-8*diag(2*p)
+    } else {
+      a_pred[t,] <- A %*% a_filt[t-1,]
+      Q_t        <- R %*% diag(exp(h[t-1,])) %*% t(R)
+      P_pred[t,,] <- A %*% P_filt[t-1,,] %*% t(A) + Q_t
+      P_pred[t,,] <- 0.5*(P_pred[t,,] + t(P_pred[t,,])) + 1e-8*diag(2*p)
+    }
+    Z_t <- c(X[t,], rep(0,p))
+    F_t <- drop(Z_t %*% P_pred[t,,] %*% Z_t) + sigma_eps^2
+    F_t <- max(F_t, 1e-10)
+    v_t <- y[t] - drop(Z_t %*% a_pred[t,])
+    K_t <- (P_pred[t,,] %*% matrix(Z_t, ncol=1)) / F_t
+    a_filt[t,]   <- a_pred[t,] + as.numeric(K_t)*v_t
+    P_filt[t,, ] <- P_pred[t,,] - K_t %*% (matrix(Z_t, nrow=1) %*% P_pred[t,,])
+    P_filt[t,, ] <- 0.5*(P_filt[t,,] + t(P_filt[t,,])) + 1e-8*diag(2*p)
+  }
+  alpha <- matrix(0, T, 2*p)
+  alpha[T, ] <- rmvnorm_psd(a_filt[T,], P_filt[T,,])
+  for(t in (T-1):1){
+    Rpred <- chol_psd(P_pred[t+1,,])
+    J_t   <- P_filt[t,,] %*% t(A) %*% backsolve(Rpred, forwardsolve(t(Rpred), diag(2*p)))
+    meanT <- a_filt[t,] + J_t %*% (alpha[t+1,] - a_pred[t+1,])
+    CovT  <- P_filt[t,,] - J_t %*% P_pred[t+1,,] %*% t(J_t)
+    CovT  <- 0.5*(CovT + t(CovT)) + 1e-8*diag(2*p)
+    alpha[t, ] <- rmvnorm_psd(meanT, CovT)
+  }
+  list(beta=alpha[,1:p,drop=FALSE], slope=alpha[,(p+1):(2*p),drop=FALSE])
+}
+
+# ---------- Omori (2007) 10-component mixture ----------
+mix_p <- c(0.00609, 0.04775, 0.13057, 0.20674, 0.22715, 0.18842, 0.12047, 0.05591, 0.01575, 0.00115)
+mix_m <- c(-10.12999, -3.97281, -2.52644, -1.54014, -0.95534, -0.43078,  0.04947,  0.52182,  1.05097,  1.66793)
+mix_v <- c(  5.79596,  2.61369,  1.76174,  1.34535,  1.03747,  0.78438,  0.57901,  0.41427,  0.27976,  0.16835)
+# center mixture to E[log(chi^2_1)] = digamma(1/2) + log(2)
+theo   <- digamma(0.5) + log(2)
+m_bar0 <- sum(mix_p * mix_m)
+mix_m  <- mix_m + (theo - m_bar0)  # shift
+stopifnot(abs(sum(mix_p * mix_m) - theo) < 1e-6)
+
+# ---------- phi slice & mu update (per coefficient) ----------
+logpost_phi_j <- function(phi_j, h_j, mu_j, xi_j, a_phi, b_phi){
+  nH <- length(h_j)
+  D  <- build_D_phi(phi_j, nH)
+  e  <- as.numeric(D %*% (h_j - mu_j))
+  lp <- -0.5 * sum(xi_j * e^2)
+  u  <- (phi_j + 1) / 2
+  if (u <= 0 || u >= 1) return(-Inf)
+  lp + (a_phi - 1)*log(u) + (b_phi - 1)*log(1 - u)
+}
+slice_phi_j <- function(phi_cur, h_j, mu_j, xi_j, a_phi, b_phi, w=0.1, m=50){
+  logy <- logpost_phi_j(phi_cur, h_j, mu_j, xi_j, a_phi, b_phi) + log(runif(1))
+  L <- max(-1, phi_cur - runif(1, 0, w)); R <- min(1, L + w)
+  j <- floor(m * runif(1)); k <- (m-1) - j
+  while (j > 0 && logpost_phi_j(L, h_j, mu_j, xi_j, a_phi, b_phi) > logy){ L <- max(-1, L - w); j <- j - 1 }
+  while (k > 0 && logpost_phi_j(R, h_j, mu_j, xi_j, a_phi, b_phi) > logy){ R <- min(1, R + w); k <- k - 1 }
+  repeat{
+    phi_prop <- runif(1, L, R)
+    lp <- logpost_phi_j(phi_prop, h_j, mu_j, xi_j, a_phi, b_phi)
+    if (lp >= logy) return(phi_prop)
+    if (phi_prop < phi_cur) L <- phi_prop else R <- phi_prop
+  }
+}
+update_mu_j <- function(h_j, phi_j, xi0, xit, m0=0, s0=10){
+  tmp <- h_j[2:length(h_j)] - phi_j * h_j[1:(length(h_j)-1)]
+  Qmu   <- xi0 + (1 - phi_j)^2 * sum(xit) + 1/s0^2
+  ellmu <- xi0 * h_j[1] + (1 - phi_j) * sum(xit * tmp) + m0/s0^2
+  rnorm(1, mean = ellmu / Qmu, sd = sqrt(1 / Qmu))
+}
+
+# ---------- Gibbs ----------
+n_iters <- 8000; burn <- 1000; keep <- n_iters - burn
+beta_store <- array(NA_real_, dim=c(keep, T, p))
+h_store    <- array(NA_real_, dim=c(keep, nH, p))
+
+h <- matrix(rep(mu_h, each=nH), nH, p)  # init: each column at its mu_j
+
+for(it in 1:n_iters){
+  # (1) beta | h
+  h_full <- rbind(h, h[nH,,drop=FALSE])
+  ff     <- ffbs(y, X, h_full, sigma_eps, a1, P1)
+  beta   <- ff$beta
+  slope  <- ff$slope
+  omega  <- slope[2:T, , drop = FALSE] - slope[1:(T-1), , drop = FALSE]   # (T-1)×p
+  ytilde <- log(omega^2 + c_eps)
+  
+  # (2) for each coefficient j: mixture -> PG prior -> Gaussian draw h_j -> update phi_j, mu_j
+  for(j in 1:p){
+    # mixture indicators s_t
+    s_idx <- integer(nH)
+    for(t in 1:nH){
+      ll <- log(mix_p) + dnorm(ytilde[t, j], mean = h[t, j] + mix_m, sd = sqrt(mix_v), log=TRUE)
+      w  <- exp(ll - max(ll)); s_idx[t] <- sample.int(length(mix_p), 1, prob = w)
+    }
+    m_vec <- mix_m[s_idx]; v_vec <- mix_v[s_idx]
+    Vinv  <- diag(1 / pmax(v_vec, 1e-10))          # Σ_ν^{-1}
+    
+    # PG prior for AR(1) on h_j
+    eta <- h[2:nH, j] - mu_h[j] - phi[j] * (h[1:(nH-1), j] - mu_h[j])
+    xi0 <- as.numeric(BayesLogit::rpg(1, h=1, z=0))
+    xit <- as.numeric(BayesLogit::rpg(length(eta), h=1, z=eta))
+    xi0 <- max(xi0, 1e-8); xit <- pmax(xit, 1e-8)
+    Winv <- diag(c(xi0, xit))                      # Σ_ξ^{-1}
+    
+    # Gaussian posterior for h_j
+    D   <- build_D_phi(phi[j], nH)
+    Q   <- Vinv + t(D) %*% Winv %*% D
+    Q   <- 0.5*(Q + t(Q)) + 1e-8*diag(nH)
+    U   <- chol_psd(Q)
+    ell <- as.numeric(Vinv %*% (ytilde[, j] - m_vec - mu_h[j]))
+    a   <- backsolve(U, ell, transpose = TRUE)
+    z   <- rnorm(nH)
+    hbar <- backsolve(U, a + z)
+    h[, j] <- hbar + mu_h[j]
+    
+    # update phi_j (slice) and mu_j (Normal)
+    xi_vec  <- c(xi0, xit)
+    phi[j]  <- slice_phi_j(phi[j], h[, j], mu_h[j], xi_vec, a_phi, b_phi, w=0.1, m=50)
+    mu_h[j] <- update_mu_j(h[, j], phi[j], xi0, xit, m0, s0)
+  }
+  
+  if (it > burn){
+    idx <- it - burn
+    beta_store[idx, , ] <- beta
+    h_store[idx, , ]    <- h
+  }
+  if (it %% 20 == 0) cat(sprintf("iter %d / %d\r", it, n_iters))
+}
+cat("\n")
+
+# ---------- posterior summaries ----------
+beta_mean <- apply(beta_store, c(2,3), mean)
+rmse_beta <- sqrt(mean((beta_mean - beta_true)^2))
+rmse_pred <- sqrt(mean((rowSums(X * beta_mean) - y)^2))
+cat(sprintf("Posterior beta RMSE: %.4f\n", rmse_beta))
+cat(sprintf("Fit RMSE on y (posterior mean beta): %.4f\n", rmse_pred))
+
+# ---------- visualize + diagnostics ----------
+j_show <- 2
+
+# h CI
+h_med <- apply(h_store[ , , j_show, drop=FALSE], 2, median)
+h_lo  <- apply(h_store[ , , j_show, drop=FALSE], 2, function(x) quantile(x, 0.05))
+h_hi  <- apply(h_store[ , , j_show, drop=FALSE], 2, function(x) quantile(x, 0.95))
+
+# standardized innovations using v_hat = E[exp(h)]
+v_hat <- apply(exp(h_store[ , , j_show, drop=FALSE]), 2, mean)
+omega_last <- slope[2:T, j_show] - slope[1:(T-1), j_show]
+z <- as.numeric(omega_last / sqrt(v_hat))
+
+cat(sprintf("Standardized z: mean=%.3f, var=%.3f\n", mean(z), var(z)))
+
+op <- par(mfrow=c(1,3))
+plot(beta_true[, j_show], type="l", xlab="time", ylab="beta_j(t)",
+     main=sprintf("beta (j=%d): true vs post. mean", j_show))
+lines(beta_mean[, j_show], lty=2); legend("topleft", c("true","post. mean"), lty=c(1,2), bty="n")
+
+plot(h_med, type="l", ylim=range(c(h_lo, h_hi, H_true[, j_show])),
+     xlab="t=1..T-1", ylab="log var", main=sprintf("h_t 90%% CI (j=%d)", j_show))
+lines(h_lo, lty=2); lines(h_hi, lty=2); lines(H_true[, j_show], col="grey40", lwd=2)
+legend("topleft", c("median","90% CI","true"), lty=c(1,2,1), col=c("black","black","grey40"), bty="n")
+
+qqnorm(z, main="Standardized innovations QQ plot"); qqline(z)
+par(op)
